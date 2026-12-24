@@ -1,0 +1,734 @@
+-- MrL Script | Hidden Code: 506 | Aimbot Fix v2.2 (Players + Bots) | Delta Compatible
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local REQUIRED_CODE = "506"
+local ESP_COLOR = Color3.fromRGB(255, 0, 0)
+local BOT_COLOR = Color3.fromRGB(255, 170, 0)
+local AIM_LOCK_STRENGTH = 1.0 -- 1.0 يثبت مباشرة على الهدف، 0.5 أنعم
+local MAX_AIM_DIST = 1500
+local FOV_RADIUS = 320
+local AIM_BIND_NAME = "MrL_AimLock"
+
+local State = {
+	Verified = false,
+	ESP = false,
+	Aimbot = false,
+	AntiAFK = false,
+	IncludeBots = true,
+	SelectedTarget = nil, -- يمكن أن يكون Player أو Model (بوت)
+	Minimized = false,
+	PlayerListOpen = false,
+	PlayerListMinimized = false,
+}
+
+local Highlights = {}
+local Billboards = {}
+local TargetButtons = {}
+
+local function getGuiParent()
+	local ok, gui = pcall(function()
+		return gethui and gethui() or game:GetService("CoreGui")
+	end)
+	if ok and gui then
+		local testOk = pcall(function()
+			local f = Instance.new("Folder")
+			f.Parent = gui
+			f:Destroy()
+		end)
+		if testOk then
+			return gui
+		end
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function getAimPart(char)
+	if not char then return nil end
+	return char:FindFirstChild("Head")
+		or char:FindFirstChild("UpperTorso")
+		or char:FindFirstChild("Torso")
+		or char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isPlayerCharacter(model)
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character == model then
+			return true
+		end
+	end
+	return false
+end
+
+local function isValidTargetEntry(entry)
+	if not entry or not entry.Model or not entry.Model.Parent then
+		return false
+	end
+	if entry.Model == LocalPlayer.Character then
+		return false
+	end
+	if entry.IsPlayer and entry.Player and entry.Player.Parent ~= Players then
+		return false
+	end
+
+	local hum = entry.Model:FindFirstChildOfClass("Humanoid")
+	local part = getAimPart(entry.Model)
+	return hum ~= nil and hum.Health > 0 and part ~= nil
+end
+
+-- يجمع اللاعبين + البوتات (NPCs) من Workspace
+local function getAllTargets()
+	local targets = {}
+	local seenModels = {}
+
+	-- 1) اللاعبون
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and player.Character then
+			local char = player.Character
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			local root = char:FindFirstChild("HumanoidRootPart")
+			if hum and hum.Health > 0 and root then
+				seenModels[char] = true
+				table.insert(targets, {
+					Key = player,
+					Model = char,
+					Name = player.DisplayName,
+					SubLabel = "@" .. player.Name,
+					IsPlayer = true,
+					Player = player,
+				})
+			end
+		end
+	end
+
+	-- 2) البوتات / NPCs
+	if State.IncludeBots then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("Humanoid") and obj.Health > 0 then
+				local model = obj.Parent
+				if model and model:IsA("Model") and not seenModels[model] and model ~= LocalPlayer.Character and not isPlayerCharacter(model) then
+					local root = model:FindFirstChild("HumanoidRootPart") or getAimPart(model)
+					if root then
+						seenModels[model] = true
+						table.insert(targets, {
+							Key = model,
+							Model = model,
+							Name = model.Name,
+							SubLabel = "BOT",
+							IsPlayer = false,
+							Player = nil,
+						})
+					end
+				end
+			end
+		end
+	end
+
+	return targets
+end
+
+local function clearESPByKey(key)
+	if Highlights[key] then
+		Highlights[key]:Destroy()
+		Highlights[key] = nil
+	end
+	if Billboards[key] then
+		Billboards[key]:Destroy()
+		Billboards[key] = nil
+	end
+end
+
+local function clearAllESP()
+	for k in pairs(Highlights) do clearESPByKey(k) end
+	for k in pairs(Billboards) do clearESPByKey(k) end
+end
+
+local function updateESP()
+	if not State.ESP then
+		clearAllESP()
+		return
+	end
+
+	local targets = getAllTargets()
+	local activeKeys = {}
+	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+	for _, entry in ipairs(targets) do
+		local key = entry.Key
+		activeKeys[key] = true
+
+		local char = entry.Model
+		local root = char:FindFirstChild("HumanoidRootPart") or getAimPart(char)
+		local head = char:FindFirstChild("Head") or root
+		local isSelected = (State.SelectedTarget == key)
+
+		local baseColor = entry.IsPlayer and ESP_COLOR or BOT_COLOR
+		local fillColor = isSelected and Color3.fromRGB(255, 80, 0) or baseColor
+
+		local hl = Highlights[key]
+		if not hl or hl.Adornee ~= char then
+			if hl then hl:Destroy() end
+			hl = Instance.new("Highlight")
+			hl.Name = "MrL_ESP_HL"
+			hl.Adornee = char
+			hl.FillColor = fillColor
+			hl.OutlineColor = baseColor
+			hl.FillTransparency = 0.45
+			hl.OutlineTransparency = 0
+			hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			hl.Parent = getGuiParent()
+			Highlights[key] = hl
+		else
+			hl.FillColor = fillColor
+			hl.OutlineColor = baseColor
+		end
+
+		if head and root then
+			local bb = Billboards[key]
+			if not bb or bb.Adornee ~= head then
+				if bb then bb:Destroy() end
+				bb = Instance.new("BillboardGui")
+				bb.Name = "MrL_ESP_Tag"
+				bb.Adornee = head
+				bb.Size = UDim2.fromOffset(180, 34)
+				bb.StudsOffset = Vector3.new(0, 2.4, 0)
+				bb.AlwaysOnTop = true
+				bb.Parent = getGuiParent()
+
+				local lbl = Instance.new("TextLabel")
+				lbl.Name = "Info"
+				lbl.Size = UDim2.fromScale(1, 1)
+				lbl.BackgroundTransparency = 1
+				lbl.TextColor3 = baseColor
+				lbl.TextStrokeTransparency = 0.2
+				lbl.Font = Enum.Font.GothamBold
+				lbl.TextSize = 13
+				lbl.Parent = bb
+
+				Billboards[key] = bb
+			end
+
+			local dist = myRoot and math.floor((myRoot.Position - root.Position).Magnitude) or 0
+			local info = bb:FindFirstChild("Info")
+			if info then
+				local tag = entry.IsPlayer and "" or " [BOT]"
+				local mark = isSelected and " [LOCK]" or ""
+				info.Text = string.format("%s%s [%dm]%s", entry.Name, tag, dist, mark)
+			end
+		end
+	end
+
+	-- تنظيف أي هدف خرج أو مات
+	for key in pairs(Highlights) do
+		if not activeKeys[key] then
+			clearESPByKey(key)
+		end
+	end
+end
+
+local function getAimTarget()
+	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not myRoot then
+		return nil
+	end
+
+	local targets = getAllTargets()
+
+	-- 1) تثبيت مباشر على الهدف المختار (لاعب أو بوت)
+	if State.SelectedTarget then
+		for _, entry in ipairs(targets) do
+			if entry.Key == State.SelectedTarget and isValidTargetEntry(entry) then
+				local part = getAimPart(entry.Model)
+				if part and (part.Position - myRoot.Position).Magnitude <= MAX_AIM_DIST then
+					return part
+				end
+			end
+		end
+	end
+
+	-- 2) وإلا أقرب لاعب/بوت لمنتصف الشاشة داخل FOV
+	local center = Vector2.new(Camera.ViewportSize.X * 0.5, Camera.ViewportSize.Y * 0.5)
+	local bestPart = nil
+	local bestDist = FOV_RADIUS
+
+	for _, entry in ipairs(targets) do
+		local part = getAimPart(entry.Model)
+		if not part then continue end
+
+		local worldDist = (part.Position - myRoot.Position).Magnitude
+		if worldDist > MAX_AIM_DIST then continue end
+
+		local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+		if not onScreen or screenPos.Z <= 0 then continue end
+
+		local dist2D = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+		if dist2D <= bestDist then
+			bestDist = dist2D
+			bestPart = part
+		end
+	end
+
+	return bestPart
+end
+
+local function applyAimLock(dt)
+	Camera = Workspace.CurrentCamera
+	if not State.Verified or not State.Aimbot or not Camera then
+		return
+	end
+
+	local target = getAimTarget()
+	if not target then
+		return
+	end
+
+	local camPos = Camera.CFrame.Position
+	local desired = CFrame.lookAt(camPos, target.Position)
+
+	if AIM_LOCK_STRENGTH >= 0.99 then
+		Camera.CFrame = desired
+	else
+		local alpha = math.clamp(AIM_LOCK_STRENGTH * math.min(dt * 60, 2), 0.15, 1)
+		Camera.CFrame = Camera.CFrame:Lerp(desired, alpha)
+	end
+end
+
+local function setAimbotEnabled(enabled)
+	State.Aimbot = enabled
+	pcall(function()
+		RunService:UnbindFromRenderStep(AIM_BIND_NAME)
+	end)
+
+	if enabled then
+		local priority = Enum.RenderPriority.Camera.Value + 1
+		RunService:BindToRenderStep(AIM_BIND_NAME, priority, applyAimLock)
+	end
+end
+
+-- بناء واجهة MrL
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "MrL_UI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = getGuiParent()
+
+local FovCircle = Instance.new("Frame")
+FovCircle.Name = "MrL_FOV"
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.Position = UDim2.fromScale(0.5, 0.5)
+FovCircle.Size = UDim2.fromOffset(FOV_RADIUS * 2, FOV_RADIUS * 2)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = false
+FovCircle.Parent = ScreenGui
+
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Color = Color3.fromRGB(255, 0, 0)
+fovStroke.Thickness = 1.5
+fovStroke.Transparency = 0.35
+fovStroke.Parent = FovCircle
+Instance.new("UICorner", FovCircle).CornerRadius = UDim.new(1, 0)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(290, 290)
+Main.Position = UDim2.new(0.5, -145, 0.5, -145)
+Main.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Draggable = true
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 12)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(220, 38, 38)
+stroke.Thickness = 1.5
+stroke.Parent = Main
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -100, 0, 40)
+Title.Position = UDim2.fromOffset(14, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "MrL"
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.Font = Enum.Font.GothamBlack
+Title.TextSize = 20
+Title.Parent = Main
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.fromOffset(30, 30)
+MinBtn.Position = UDim2.new(1, -74, 0, 5)
+MinBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+MinBtn.Text = "-"
+MinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+MinBtn.Font = Enum.Font.GothamBlack
+MinBtn.TextSize = 18
+MinBtn.Parent = Main
+Instance.new("UICorner", MinBtn).CornerRadius = UDim.new(0, 8)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(30, 30)
+CloseBtn.Position = UDim2.new(1, -38, 0, 5)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 90, 90)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 14
+CloseBtn.Parent = Main
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 8)
+
+local KeyFrame = Instance.new("Frame")
+KeyFrame.Size = UDim2.new(1, -24, 1, -54)
+KeyFrame.Position = UDim2.fromOffset(12, 46)
+KeyFrame.BackgroundTransparency = 1
+KeyFrame.Parent = Main
+
+local KeyBox = Instance.new("TextBox")
+KeyBox.Size = UDim2.new(1, 0, 0, 44)
+KeyBox.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+KeyBox.PlaceholderText = "أدخل الرمز"
+KeyBox.Text = ""
+KeyBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+KeyBox.PlaceholderColor3 = Color3.fromRGB(145, 145, 160)
+KeyBox.Font = Enum.Font.GothamBold
+KeyBox.TextSize = 15
+KeyBox.ClearTextOnFocus = false
+KeyBox.Parent = KeyFrame
+Instance.new("UICorner", KeyBox).CornerRadius = UDim.new(0, 8)
+
+local VerifyBtn = Instance.new("TextButton")
+VerifyBtn.Size = UDim2.new(1, 0, 0, 44)
+VerifyBtn.Position = UDim2.fromOffset(0, 54)
+VerifyBtn.BackgroundColor3 = Color3.fromRGB(220, 38, 38)
+VerifyBtn.Text = "تفعيل"
+VerifyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+VerifyBtn.Font = Enum.Font.GothamBold
+VerifyBtn.TextSize = 15
+VerifyBtn.Parent = KeyFrame
+Instance.new("UICorner", VerifyBtn).CornerRadius = UDim.new(0, 8)
+
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, 0, 0, 30)
+StatusLbl.Position = UDim2.fromOffset(0, 108)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Text = "أدخل الرمز"
+StatusLbl.TextColor3 = Color3.fromRGB(180, 180, 195)
+StatusLbl.Font = Enum.Font.Gotham
+StatusLbl.TextSize = 13
+StatusLbl.Parent = KeyFrame
+
+local HubFrame = Instance.new("Frame")
+HubFrame.Size = UDim2.new(1, -24, 1, -54)
+HubFrame.Position = UDim2.fromOffset(12, 46)
+HubFrame.BackgroundTransparency = 1
+HubFrame.Visible = false
+HubFrame.Parent = Main
+
+local function makeToggle(text, yPos, defaultOn, onToggle)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 38)
+	btn.Position = UDim2.fromOffset(0, yPos)
+	local active = defaultOn or false
+	btn.BackgroundColor3 = active and Color3.fromRGB(185, 28, 28) or Color3.fromRGB(32, 32, 39)
+	btn.Text = text .. (active and ": ON" or ": OFF")
+	btn.TextColor3 = Color3.fromRGB(235, 235, 245)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.Parent = HubFrame
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+	btn.MouseButton1Click:Connect(function()
+		active = not active
+		btn.Text = text .. (active and ": ON" or ": OFF")
+		btn.BackgroundColor3 = active and Color3.fromRGB(185, 28, 28) or Color3.fromRGB(32, 32, 39)
+		onToggle(active)
+	end)
+end
+
+makeToggle("كشف اللاعبين والبوتات (ESP)", 0, false, function(v)
+	State.ESP = v
+	updateESP()
+end)
+
+makeToggle("أيم بوت (Aimbot)", 44, false, function(v)
+	setAimbotEnabled(v)
+	FovCircle.Visible = v and State.Verified and not State.Minimized
+end)
+
+makeToggle("شمل البوتات (NPCs)", 88, true, function(v)
+	State.IncludeBots = v
+	updateESP()
+	if State.PlayerListOpen then
+		refreshTargetList()
+	end
+end)
+
+makeToggle("منع الخروج (Anti-AFK)", 132, false, function(v)
+	State.AntiAFK = v
+end)
+
+local ListToggleBtn = Instance.new("TextButton")
+ListToggleBtn.Size = UDim2.new(1, 0, 0, 40)
+ListToggleBtn.Position = UDim2.fromOffset(0, 178)
+ListToggleBtn.BackgroundColor3 = Color3.fromRGB(45, 22, 26)
+ListToggleBtn.Text = "قائمة اللاعبين والبوتات (تلقائي)"
+ListToggleBtn.TextColor3 = Color3.fromRGB(255, 110, 110)
+ListToggleBtn.Font = Enum.Font.GothamBold
+ListToggleBtn.TextSize = 13
+ListToggleBtn.Parent = HubFrame
+Instance.new("UICorner", ListToggleBtn).CornerRadius = UDim.new(0, 8)
+
+-- لوحة قائمة الأسامي (تصغير وتكبير مستقل)
+local PlayerPanel = Instance.new("Frame")
+PlayerPanel.Name = "MrL_PlayerList"
+PlayerPanel.Size = UDim2.fromOffset(260, 300)
+PlayerPanel.Position = UDim2.new(0.5, 160, 0.5, -150)
+PlayerPanel.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+PlayerPanel.BorderSizePixel = 0
+PlayerPanel.Active = true
+PlayerPanel.Draggable = true
+PlayerPanel.Visible = false
+PlayerPanel.Parent = ScreenGui
+Instance.new("UICorner", PlayerPanel).CornerRadius = UDim.new(0, 12)
+
+local pStroke = Instance.new("UIStroke")
+pStroke.Color = Color3.fromRGB(220, 38, 38)
+pStroke.Thickness = 1.5
+pStroke.Parent = PlayerPanel
+
+local PanelTitle = Instance.new("TextLabel")
+PanelTitle.Size = UDim2.new(1, -108, 0, 38)
+PanelTitle.Position = UDim2.fromOffset(12, 0)
+PanelTitle.BackgroundTransparency = 1
+PanelTitle.Text = "الأهداف (تلقائي)"
+PanelTitle.TextXAlignment = Enum.TextXAlignment.Left
+PanelTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+PanelTitle.Font = Enum.Font.GothamBold
+PanelTitle.TextSize = 13
+PanelTitle.Parent = PlayerPanel
+
+local PanelMinBtn = Instance.new("TextButton")
+PanelMinBtn.Size = UDim2.fromOffset(30, 28)
+PanelMinBtn.Position = UDim2.new(1, -70, 0, 5)
+PanelMinBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+PanelMinBtn.Text = "-"
+PanelMinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+PanelMinBtn.Font = Enum.Font.GothamBlack
+PanelMinBtn.TextSize = 16
+PanelMinBtn.Parent = PlayerPanel
+Instance.new("UICorner", PanelMinBtn).CornerRadius = UDim.new(0, 7)
+
+local PanelCloseBtn = Instance.new("TextButton")
+PanelCloseBtn.Size = UDim2.fromOffset(30, 28)
+PanelCloseBtn.Position = UDim2.new(1, -36, 0, 5)
+PanelCloseBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+PanelCloseBtn.Text = "X"
+PanelCloseBtn.TextColor3 = Color3.fromRGB(255, 90, 90)
+PanelCloseBtn.Font = Enum.Font.GothamBold
+PanelCloseBtn.TextSize = 13
+PanelCloseBtn.Parent = PlayerPanel
+Instance.new("UICorner", PanelCloseBtn).CornerRadius = UDim.new(0, 7)
+
+local PanelBody = Instance.new("Frame")
+PanelBody.Size = UDim2.new(1, 0, 1, -38)
+PanelBody.Position = UDim2.fromOffset(0, 38)
+PanelBody.BackgroundTransparency = 1
+PanelBody.Parent = PlayerPanel
+
+local AutoBtn = Instance.new("TextButton")
+AutoBtn.Size = UDim2.new(1, -16, 0, 34)
+AutoBtn.Position = UDim2.fromOffset(8, 4)
+AutoBtn.BackgroundColor3 = Color3.fromRGB(185, 28, 28)
+AutoBtn.Text = "تلقائي (أقرب هدف) [مفعل]"
+AutoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AutoBtn.Font = Enum.Font.GothamBold
+AutoBtn.TextSize = 12
+AutoBtn.Parent = PanelBody
+Instance.new("UICorner", AutoBtn).CornerRadius = UDim.new(0, 7)
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, -16, 1, -48)
+Scroll.Position = UDim2.fromOffset(8, 44)
+Scroll.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+Scroll.BorderSizePixel = 0
+Scroll.ScrollBarThickness = 5
+Scroll.CanvasSize = UDim2.fromOffset(0, 0)
+Scroll.Parent = PanelBody
+Instance.new("UICorner", Scroll).CornerRadius = UDim.new(0, 8)
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 5)
+Layout.Parent = Scroll
+
+local function syncTargetSelectionUI(entry)
+	if entry then
+		State.SelectedTarget = entry.Key
+		AutoBtn.BackgroundColor3 = Color3.fromRGB(36, 36, 44)
+		AutoBtn.Text = "تلقائي (أقرب هدف)"
+		ListToggleBtn.Text = "محدد: " .. entry.Name
+		PanelTitle.Text = "محدد: " .. entry.Name
+		for k, b in pairs(TargetButtons) do
+			b.BackgroundColor3 = (k == entry.Key) and Color3.fromRGB(185, 28, 28) or Color3.fromRGB(36, 36, 44)
+		end
+	else
+		State.SelectedTarget = nil
+		AutoBtn.BackgroundColor3 = Color3.fromRGB(185, 28, 28)
+		AutoBtn.Text = "تلقائي (أقرب هدف) [مفعل]"
+		ListToggleBtn.Text = "قائمة اللاعبين والبوتات (تلقائي)"
+		PanelTitle.Text = "الأهداف (تلقائي)"
+		for _, b in pairs(TargetButtons) do
+			b.BackgroundColor3 = Color3.fromRGB(36, 36, 44)
+		end
+	end
+	updateESP()
+end
+
+local function setPlayerPanelMinimized(minimized)
+	State.PlayerListMinimized = minimized
+	if minimized then
+		PlayerPanel.Size = UDim2.fromOffset(260, 40)
+		PanelBody.Visible = false
+		PanelMinBtn.Text = "+"
+	else
+		PlayerPanel.Size = UDim2.fromOffset(260, 300)
+		PanelBody.Visible = true
+		PanelMinBtn.Text = "-"
+	end
+end
+
+PanelMinBtn.MouseButton1Click:Connect(function()
+	setPlayerPanelMinimized(not State.PlayerListMinimized)
+end)
+
+PanelCloseBtn.MouseButton1Click:Connect(function()
+	State.PlayerListOpen = false
+	PlayerPanel.Visible = false
+end)
+
+function refreshTargetList()
+	for _, child in ipairs(Scroll:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+	table.clear(TargetButtons)
+
+	local targets = getAllTargets()
+	local stillExists = false
+
+	for _, entry in ipairs(targets) do
+		local key = entry.Key
+		local isSelected = (State.SelectedTarget == key)
+		if isSelected then
+			stillExists = true
+		end
+
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -6, 0, 34)
+		btn.BackgroundColor3 = isSelected and Color3.fromRGB(185, 28, 28) or Color3.fromRGB(36, 36, 44)
+		btn.Text = string.format("%s [%s]%s", entry.Name, entry.SubLabel, isSelected and " ✓" or "")
+		btn.TextColor3 = entry.IsPlayer and Color3.fromRGB(245, 245, 250) or Color3.fromRGB(255, 200, 90)
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 12
+		btn.Parent = Scroll
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+
+		TargetButtons[key] = btn
+
+		btn.MouseButton1Click:Connect(function()
+			-- إذا ضغطت على نفس الهدف المحدد مرة ثانية يرجع للتلقائي، وإلا يحدده
+			if State.SelectedTarget == key then
+				syncTargetSelectionUI(nil)
+			else
+				syncTargetSelectionUI(entry)
+			end
+			refreshTargetList()
+		end)
+	end
+
+	if State.SelectedTarget ~= nil and not stillExists then
+		syncTargetSelectionUI(nil)
+	end
+
+	Scroll.CanvasSize = UDim2.fromOffset(0, Layout.AbsoluteContentSize.Y + 8)
+end
+
+AutoBtn.MouseButton1Click:Connect(function()
+	syncTargetSelectionUI(nil)
+	refreshTargetList()
+end)
+
+ListToggleBtn.MouseButton1Click:Connect(function()
+	State.PlayerListOpen = not State.PlayerListOpen
+	PlayerPanel.Visible = State.PlayerListOpen
+	if State.PlayerListOpen then
+		setPlayerPanelMinimized(State.PlayerListMinimized)
+		refreshTargetList()
+	end
+end)
+
+-- تصغير وتكبير النافذة الأساسية بشكل مستقل عن قائمة الأسامي
+MinBtn.MouseButton1Click:Connect(function()
+	State.Minimized = not State.Minimized
+	if State.Minimized then
+		Main.Size = UDim2.fromOffset(290, 42)
+		KeyFrame.Visible = false
+		HubFrame.Visible = false
+		FovCircle.Visible = false
+		MinBtn.Text = "+"
+	else
+		Main.Size = UDim2.fromOffset(290, 290)
+		KeyFrame.Visible = not State.Verified
+		HubFrame.Visible = State.Verified
+		FovCircle.Visible = State.Verified and State.Aimbot
+		MinBtn.Text = "-"
+	end
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+	State.ESP = false
+	setAimbotEnabled(false)
+	clearAllESP()
+	ScreenGui:Destroy()
+end)
+
+VerifyBtn.MouseButton1Click:Connect(function()
+	local input = tostring(KeyBox.Text):gsub("%s+", "")
+	if input == REQUIRED_CODE then
+		State.Verified = true
+		KeyFrame.Visible = false
+		HubFrame.Visible = true
+		FovCircle.Visible = State.Aimbot
+		refreshTargetList()
+	else
+		StatusLbl.Text = "الرمز غير صحيح"
+		StatusLbl.TextColor3 = Color3.fromRGB(255, 90, 90)
+	end
+end)
+
+LocalPlayer.Idled:Connect(function()
+	if not State.AntiAFK then return end
+	local vu = game:GetService("VirtualUser")
+	if vu then
+		pcall(function()
+			vu:CaptureController()
+			vu:ClickButton2(Vector2.new())
+		end)
+	end
+end)
+
+local lastEspUpdate = 0
+RunService.RenderStepped:Connect(function(dt)
+	if not State.Verified then
+		return
+	end
+	lastEspUpdate += dt
+	if lastEspUpdate >= 0.25 then -- أخف على Delta مع فحص Workspace
+		lastEspUpdate = 0
+		updateESP()
+	end
+end)
